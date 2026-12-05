@@ -1,0 +1,36 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+
+# Original datasets
+/data/
+*.xls
+*.xlsx
+*.xlsm
+
+# Training outputs and model weights
+/results_periodic/
+/results_periodic_quick/
+/results/
+/outputs/
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
