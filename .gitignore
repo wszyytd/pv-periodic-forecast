@@ -13,10 +13,13 @@ __pycache__/
 !.env.example
 
 # Original datasets
-/data/
+/data/*
 *.xls
 *.xlsx
 *.xlsm
+!/data/2024-2025南京绕城高速各站点数据求和.xlsx
+!/data/2024-2025气象.xlsx
+!/data/2024-2025气象（归一化后）.xlsx
 
 # Training outputs and model weights
 /results_periodic/

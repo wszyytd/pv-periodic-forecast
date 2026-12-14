@@ -1,6 +1,7 @@
 """Fit the multi-period W-DSTGNN for 1–4 hour Tiexinqiao PV forecasts."""
 
 import argparse
+from datetime import datetime
 import json
 import os
 import random
@@ -21,6 +22,10 @@ from matplotlib import pyplot as plt
 
 
 TARGET_NODE = "铁心桥"
+DATA_DIR = Path(__file__).resolve().parent / "data"
+DEFAULT_PV = DATA_DIR / "2024-2025南京绕城高速各站点数据求和.xlsx"
+DEFAULT_WEATHER = DATA_DIR / "2024-2025气象.xlsx"
+NORMALIZED_WEATHER = DATA_DIR / "2024-2025气象（归一化后）.xlsx"
 WEATHER_COLUMNS = ["RH", "E", "D", "UV"]
 DAYLIGHT_HOURS = range(7, 18)
 RECENT_STEPS = 6
@@ -76,7 +81,7 @@ def read_hourly_sheet(source, sheet, hours, name, filename):
     return result
 
 
-def prepare(pv_path, weather_path, target_path=None):
+def read_inputs(pv_path, weather_path, target_path=None):
     with pd.ExcelFile(pv_path) as workbook:
         names = workbook.sheet_names
         if len(names) != 9 or TARGET_NODE not in names:
@@ -85,26 +90,68 @@ def prepare(pv_path, weather_path, target_path=None):
         pv = pd.concat([
             read_hourly_sheet(workbook, node, range(24), node, pv_path.name) for node in nodes
         ], axis=1)
-    weather = pd.read_excel(weather_path, usecols=range(5))
+    weather = pd.read_excel(weather_path, usecols=range(5), na_values=["*"])
+    headers = list(map(str, weather.columns))
     weather.columns = ["time", *WEATHER_COLUMNS]
     weather["time"] = pd.to_datetime(weather["time"], errors="raise")
     if weather["time"].isna().any() or weather["time"].duplicated().any():
         raise ValueError("气象表含空时间或重复时间")
-    weather = weather.set_index("time").apply(pd.to_numeric, errors="coerce")
+    weather = weather.set_index("time").apply(pd.to_numeric, errors="raise")
     data = pv.join(weather, how="inner")
     if target_path is not None:
         target = read_hourly_sheet(target_path, 0, DAYLIGHT_HOURS, "label", target_path.name)
         data = data.join(target, how="inner")
     data = data.sort_index()
-    data = data.loc[SPLITS[0][1]:SPLITS[-1][2]]
     data = data[data.index.hour.isin(DAYLIGHT_HOURS)]
+    return data, nodes, headers
+
+
+def validate_observations(data, nodes, normalized):
     if data.empty:
         raise ValueError("输入表在实验时段内没有匹配的白天整点数据")
     power = data[nodes].to_numpy()
     if not np.isfinite(power).all() or (power < 0).any():
         raise ValueError("对齐后的光伏功率包含缺失、非有限数值或负值")
-    if target_path is not None and not np.allclose(data[TARGET_NODE], data["label"]):
+    if "label" in data and not np.allclose(data[TARGET_NODE], data["label"]):
         raise ValueError("铁心桥校验表与多站光伏表的铁心桥序列不一致")
+    weather = data[WEATHER_COLUMNS]
+    if np.isinf(weather.to_numpy()).any():
+        raise ValueError("气象表存在无穷值")
+    if normalized and ((weather < 0) | (weather > 1)).any().any():
+        raise ValueError("归一化表中的气象值应在 [0, 1] 之间")
+
+
+def transform_inputs(data, meta):
+    """Apply the fitted training statistics, including when only history is available."""
+    normalized = data[meta["nodes"]] / np.asarray(meta["pv_scale"])
+    weather = data[WEATHER_COLUMNS].fillna(meta["weather_median"]).to_numpy(dtype=float)
+    weather = (weather - np.asarray(meta["weather_mean"])) / np.asarray(meta["weather_std"])
+    angles = 2 * np.pi * data.index.hour.to_numpy() / 24
+    features = np.column_stack([weather, np.sin(angles), np.cos(angles)])
+    return normalized, pd.DataFrame(features, index=data.index)
+
+
+def make_dataset(normalized, weather_features, targets, label):
+    power_windows, weather_windows, labels, times = [], [], [], []
+    for history, future in window_times(normalized.index, targets):
+        power_windows.append(normalized.loc[history].to_numpy())
+        weather_windows.append(weather_features.loc[history].to_numpy())
+        labels.append(normalized.loc[future, TARGET_NODE].to_numpy())
+        times.append(future[0] - pd.Timedelta(hours=1))
+    if not times:
+        raise ValueError(f"{label} 没有完整的 18 点历史和 4 点目标窗口")
+    dataset = TensorDataset(*[
+        torch.tensor(np.stack(values), dtype=torch.float32)
+        for values in (power_windows, weather_windows, labels)
+    ])
+    return dataset, pd.DatetimeIndex(times)
+
+
+def prepare(pv_path, weather_path, target_path=None):
+    data, nodes, headers = read_inputs(pv_path, weather_path, target_path)
+    data = data.loc[SPLITS[0][1]:SPLITS[-1][2]]
+    pre_scaled = weather_path.name == NORMALIZED_WEATHER.name
+    validate_observations(data, nodes, pre_scaled)
 
     parts = [data.loc[start:end] for _, start, end in SPLITS]
     train = parts[0]
@@ -113,20 +160,27 @@ def prepare(pv_path, weather_path, target_path=None):
     scale = train[nodes].max()
     if (scale <= 0).any():
         raise ValueError("每个站点在训练时段内都需要至少一个正功率值")
-    weather_all = data[WEATHER_COLUMNS]
-    if np.isinf(weather_all.to_numpy()).any():
-        raise ValueError("气象表存在无穷值")
     train_weather = train[WEATHER_COLUMNS]
     median = train_weather.median()
     if median.isna().any():
         raise ValueError("训练集中至少一项气象变量全为空")
-    scaler = StandardScaler().fit(train_weather.fillna(median))
-    angles = 2 * np.pi * data.index.hour.to_numpy() / 24
-    weather_features = np.column_stack([
-        scaler.transform(weather_all.fillna(median)), np.sin(angles), np.cos(angles),
-    ])
-    weather_features = pd.DataFrame(weather_features, index=data.index)
-    normalized = data[nodes] / scale
+    if pre_scaled:
+        # The supplied comparison file already uses full-period min/max.
+        mean, std = np.zeros(len(WEATHER_COLUMNS)), np.ones(len(WEATHER_COLUMNS))
+    else:
+        scaler = StandardScaler().fit(train_weather.fillna(median))
+        mean, std = scaler.mean_, scaler.scale_
+    meta = dict(
+        nodes=nodes, target=TARGET_NODE, pv_scale=scale.tolist(),
+        timezone="Asia/Shanghai", weather_columns=WEATHER_COLUMNS,
+        recent_hours=RECENT_STEPS, forecast_hours=HORIZON,
+        lag_blocks=["recent", "day", "week", "calendar_month"],
+        weather_file=weather_path.name, weather_headers=headers,
+        weather_transform="provided_minmax" if pre_scaled else "train_standard",
+        weather_missing=data[WEATHER_COLUMNS].isna().sum().to_dict(),
+        weather_median=median.to_dict(), weather_mean=mean.tolist(), weather_std=std.tolist(),
+    )
+    normalized, weather_features = transform_inputs(data, meta)
 
     # Fit the static graph to training residuals after subtracting each hour's mean.
     residual = normalized.loc[train.index]
@@ -137,29 +191,11 @@ def prepare(pv_path, weather_path, target_path=None):
 
     datasets, origins = [], []
     for (name, start, end), part in zip(SPLITS, parts):
-        power_windows, weather_windows, targets, times = [], [], [], []
-        for history, future in window_times(data.index, part.index):
-            power_windows.append(normalized.loc[history].to_numpy())
-            weather_windows.append(weather_features.loc[history].to_numpy())
-            targets.append(normalized.loc[future, TARGET_NODE].to_numpy())
-            times.append(future[0] - pd.Timedelta(hours=1))
-        if not times:
-            raise ValueError(f"{name}（{start} 至 {end}）没有完整的 18 点历史和 4 点目标窗口")
-        datasets.append(TensorDataset(*[
-            torch.tensor(np.stack(values), dtype=torch.float32)
-            for values in (power_windows, weather_windows, targets)
-        ]))
-        origins.append(pd.DatetimeIndex(times))
-    meta = dict(
-        nodes=nodes, target=TARGET_NODE, pv_scale=scale.tolist(),
-        timezone="Asia/Shanghai", weather_columns=WEATHER_COLUMNS,
-        recent_hours=RECENT_STEPS, forecast_hours=HORIZON,
-        lag_blocks=["recent", "day", "week", "calendar_month"],
-        weather_median=median.to_dict(), weather_mean=scaler.mean_.tolist(),
-        weather_std=scaler.scale_.tolist(),
-        splits={name: dict(start=start, end=end, windows=len(dataset))
-                for (name, start, end), dataset in zip(SPLITS, datasets)},
-    )
+        dataset, times = make_dataset(normalized, weather_features, part.index, f"{name}（{start} 至 {end}）")
+        datasets.append(dataset)
+        origins.append(times)
+    meta["splits"] = {name: dict(start=start, end=end, windows=len(dataset))
+                      for (name, start, end), dataset in zip(SPLITS, datasets)}
     return datasets, origins, torch.tensor(adjacency, dtype=torch.float32), meta
 
 
@@ -322,12 +358,18 @@ def write_json(path, value):
 
 def run(args, output, device):
     (train, validation, test), origins, adjacency, meta = prepare(args.pv, args.weather, args.target)
+    print(f"Weather: {meta['weather_file']} ({meta['weather_transform']}). Missing: {meta['weather_missing']}", flush=True)
+    if meta["weather_transform"] == "provided_minmax":
+        print("注意：归一化表使用了全时期极值，仅供对照。正式评估建议使用原始气象表。", flush=True)
     print(f"Device: {device}. Windows: train={len(train)}, validation={len(validation)}, test={len(test)}", flush=True)
+    if output.is_dir() and any(output.iterdir()):
+        raise ValueError(f"输出目录非空，请用 --output 指定新目录：{output}")
     output.mkdir(parents=True, exist_ok=True)
+    epochs = args.epochs if args.epochs is not None else (1 if args.quick else 100)
+    meta.update(seed=args.seed, max_epochs=epochs, quick=args.quick)
     write_json(output / "preprocess.json", meta)
     np.save(output / "static_graph.npy", adjacency.numpy())
     candidates = [BASE_CONFIG] if args.quick else list(ParameterGrid(PARAMETERS))
-    epochs = args.epochs if args.epochs is not None else (1 if args.quick else 100)
     log, selected = [], {}
     for tag, attention in [("dynamic", False), ("AMFA", True)]:
         best_loss = float("inf")
@@ -370,12 +412,24 @@ def run(args, output, device):
     print(f"Results: {output.resolve()}")
 
 
+def select_device(name):
+    if name == "cuda" and not torch.cuda.is_available():
+        raise ValueError("此环境未检测到可用的 CUDA，请使用 --device cpu")
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if name == "auto" else name)
+    if device.type == "cpu":
+        torch.set_num_threads(min(os.cpu_count() or 1, 4))
+    return device
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pv", type=Path, default=Path("2024-2025南京绕城高速各站点数据求和.xlsx"))
-    parser.add_argument("--weather", type=Path, default=Path("2024-2025气象.xlsx"))
+    parser.add_argument("--pv", type=Path, default=DEFAULT_PV)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--weather", type=Path, default=DEFAULT_WEATHER, help="原始气象表，默认读取 data 目录")
+    group.add_argument("--normalized", dest="weather", action="store_const", const=NORMALIZED_WEATHER,
+                       help="对照实验：使用随附全时期归一化表，不再标准化")
     parser.add_argument("--target", type=Path, help="可选的铁心桥校验表，训练目标取自九站表")
-    parser.add_argument("--output", type=Path, help="结果目录，默认 results_periodic 或 results_periodic_quick")
+    parser.add_argument("--output", type=Path, help="空结果目录，默认在 results 中按时间和种子创建")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--epochs", type=int, help="每组最多训练轮数，完整模式默认 100，快速模式默认 1")
     parser.add_argument("--seed", type=int, default=42)
@@ -389,14 +443,12 @@ def main():
                if path is not None and not path.is_file()]
     if missing:
         parser.error("找不到输入文件：" + "、".join(missing))
-    if args.device == "cuda" and not torch.cuda.is_available():
-        parser.error("此环境未检测到可用的 CUDA，请使用 --device cpu")
-    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
-    if device.type == "cpu":
-        torch.set_num_threads(min(os.cpu_count() or 1, 4))
-    output = args.output or Path("results_periodic_quick" if args.quick else "results_periodic")
+    tag = "normalized" if args.weather == NORMALIZED_WEATHER else "weather"
+    if args.quick:
+        tag += "-quick"
+    output = args.output or Path("results") / f"{tag}-{datetime.now():%Y%m%d-%H%M%S}-seed{args.seed}"
     try:
-        run(args, output, device)
+        run(args, output, select_device(args.device))
     except (ValueError, OSError) as error:
         parser.exit(1, f"运行失败：{error}\n")
 
