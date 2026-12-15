@@ -2,7 +2,41 @@
 
 用九站光伏记录和四项气象特征，预测铁心桥未来 1 至 4 小时的光伏功率。每天在北京时间 12 点和 13 点各做一次预测。输入包括最近 6 小时，以及前一天、前一周、前一个日历月对应时段各 4 小时的记录。
 
-## Linux 服务器
+## 已有三次训练结果时直接做集成和误差分析
+
+在 Linux 服务器的项目根目录打开 Bash。将 `run` 指向 `train_cuda.sh` 生成的实验根目录，下面以 2026 年 12 月 14 日的原始气象实验为例。代码和输入表随 Git 提供。权重从本机的实验目录读取，无需重新训练。
+
+```bash
+git pull --ff-only origin main
+source .venv/bin/activate
+run=results/raw-20261214-220205
+DEVICE=cuda bash run_ensemble.sh "$run" '2025-02-19 13:00'
+```
+
+脚本对测试集做回测，再用指定时刻及之前的历史数据预测未来四小时。省略时间参数时只跑回测。省略 `DEVICE=cuda` 时自动选择可用设备。每次创建带时间戳的独立输出目录和同名 ZIP。打开终端末尾打印的 `report.html` 即可离线阅读报告。原始权重和训练文件保持不变。
+
+每个 `seed42`、`seed43`、`seed44` 目录都需要 `AMFA_best.pt`、`AMFA_best.json`、`preprocess.json`。程序检查种子编号及预处理设置，用相同的历史窗口分别推理，将每个模型的输出还原为原始单位并将负值置零，最后按各三分之一的权重求平均。集成不使用测试标签选择权重。需要单独执行某个步骤时可用以下命令。
+
+```bash
+# 回测并生成报告
+.venv/bin/python ensemble_periodic.py "$run" --device cuda
+# 仅预测指定时刻之后的四个小时，无需未来观测值
+.venv/bin/python ensemble_periodic.py "$run" --device cuda --origin '2025-02-19 13:00'
+```
+
+| 输出文件 | 内容 |
+| --- | --- |
+| `comparison.csv` | 三个成员、各自评分的均值、集成评分及前一天同一时刻基线 |
+| `predictions.csv` | 每个起报时刻的实测值、三个成员的输出、集成预测和误差 |
+| `by_horizon.csv`、`by_hour.csv` | 按提前时长和目标钟点分别统计集成与基线 |
+| `by_power_band.csv`、`by_date.csv` | 按实测功率区间和目标日期分别统计 |
+| `largest_errors.csv` | 绝对误差最大的十条预测 |
+| `run.json` | 实验名称、集成权重、设备及预处理参数 |
+| `single/forecast.csv` | 脚本带起报时间时生成，含三个成员及集成预测值 |
+
+`ensemble` 表示先平均预测值再评分，`member_mean` 表示先评分再平均指标。误差和平均偏差的方向均为预测减实测。MAPE 排除实测为零的记录，WAPE 为绝对误差总和除以实测值绝对值总和，两者均按百分数输出。分母为零的相应指标留空。按功率分组时采用训练期铁心桥峰值的 5% 和 20% 作为边界，实测功率仅用于事后分组。时距与目标钟点有关，不能仅凭时距分组断定误差原因。
+
+## Linux 服务器完整训练
 
 已有仓库和可用的 CUDA 虚拟环境时，在仓库根目录执行下面的命令。三张 Excel 表随 Git 同步，无需另外下载 Release，也无需重装 PyTorch。
 

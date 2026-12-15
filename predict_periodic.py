@@ -40,15 +40,27 @@ def check_schema(meta, nodes, headers, weather_path):
         raise ValueError("原始气象表与归一化表的权重不能混用，请使用对应的训练结果")
 
 
+def load_model(folder, tag, device):
+    config = json.loads((folder / f"{tag}_best.json").read_text(encoding="utf-8"))
+    state = torch.load(folder / f"{tag}_best.pt", map_location="cpu", weights_only=True)
+    model = create_model(state["adjacency"], config)
+    model.load_state_dict(state)
+    return model.to(device).eval()
+
+
 def load_models(folder, device):
-    models = {}
-    for tag in ("AMFA", "dynamic"):
-        config = json.loads((folder / f"{tag}_best.json").read_text(encoding="utf-8"))
-        state = torch.load(folder / f"{tag}_best.pt", map_location="cpu", weights_only=True)
-        model = create_model(state["adjacency"], config)
-        model.load_state_dict(state)
-        models[tag] = model.to(device).eval()
-    return models
+    return {tag: load_model(folder, tag, device) for tag in ("AMFA", "dynamic")}
+
+
+def prepare_test(data, meta):
+    split = meta["splits"]["test"]
+    data = data.loc[meta["splits"]["train"]["start"]:split["end"]]
+    validate_observations(data, meta["nodes"], meta.get("weather_transform") == "provided_minmax")
+    targets = data.loc[split["start"]:split["end"]].index
+    test, times = make_dataset(*transform_inputs(data, meta), targets, "测试集")
+    if len(test) != split["windows"]:
+        raise ValueError("回测窗口数与训练记录不符，请检查两张输入表的时间范围")
+    return test, times
 
 
 def forecast_at(data, meta, models, origin, device):
@@ -92,13 +104,7 @@ def predict(args):
         output.mkdir(exist_ok=True, parents=True)
         result.to_csv(output / "forecast.csv", index=False)
     else:
-        split = meta["splits"]["test"]
-        data = data.loc[meta["splits"]["train"]["start"]:split["end"]]
-        validate_observations(data, nodes, meta.get("weather_transform") == "provided_minmax")
-        targets = data.loc[split["start"]:split["end"]].index
-        test, times = make_dataset(*transform_inputs(data, meta), targets, "测试集")
-        if len(test) != split["windows"]:
-            raise ValueError("回测窗口数与训练记录不符，请检查两张输入表的时间范围")
+        test, times = prepare_test(data, meta)
         output.mkdir(exist_ok=True, parents=True)
         result = pd.DataFrame([
             save_evaluation(model, test, times, meta["pv_scale"][-1], tag, output, device)
